@@ -1,0 +1,971 @@
+# app.py
+# AI 售前方案与投标材料 Agent
+# 运行：
+#   streamlit run app.py
+
+import os
+import re
+import json
+import math
+import time
+import uuid
+import shutil
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import List, Dict, Any
+
+import streamlit as st
+from docx import Document
+from docx.shared import Pt
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+from pypdf import PdfReader
+
+try:
+    from openai import OpenAI
+except Exception:
+    OpenAI = None
+
+
+APP_TITLE = "AI 售前方案与投标材料 Agent"
+BASE_DIR = Path("agent_projects").resolve()
+BASE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def safe_filename(name: str) -> str:
+    name = re.sub(r'[\\/:*?"<>|]+', "_", name.strip())
+    name = re.sub(r"\s+", "_", name)
+    return name[:120] or f"file_{uuid.uuid4().hex[:8]}"
+
+
+def now_id() -> str:
+    return time.strftime("%Y%m%d_%H%M%S")
+
+
+def read_text_file(path: Path) -> str:
+    for enc in ["utf-8", "utf-8-sig", "gbk", "gb18030", "latin-1"]:
+        try:
+            return path.read_text(encoding=enc, errors="ignore")
+        except Exception:
+            continue
+    return ""
+
+
+def read_docx(path: Path) -> str:
+    doc = Document(str(path))
+    parts = []
+    for p in doc.paragraphs:
+        text = p.text.strip()
+        if text:
+            parts.append(text)
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    return "\n".join(parts)
+
+
+def read_pdf(path: Path) -> str:
+    text_parts = []
+    reader = PdfReader(str(path))
+    for i, page in enumerate(reader.pages):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        if text.strip():
+            text_parts.append(f"\n--- PDF第{i + 1}页 ---\n{text}")
+    return "\n".join(text_parts)
+
+
+def read_xlsx(path: Path) -> str:
+    wb = load_workbook(str(path), data_only=True, read_only=True)
+    parts = []
+    for ws in wb.worksheets:
+        parts.append(f"\n--- 工作表：{ws.title} ---")
+        max_rows = min(ws.max_row or 0, 500)
+        max_cols = min(ws.max_column or 0, 40)
+        for r in ws.iter_rows(min_row=1, max_row=max_rows, max_col=max_cols, values_only=True):
+            cells = ["" if v is None else str(v).strip() for v in r]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    return "\n".join(parts)
+
+
+def extract_text_from_file(path: Path) -> str:
+    suffix = path.suffix.lower()
+    try:
+        if suffix in [".txt", ".md", ".csv", ".json", ".log"]:
+            return read_text_file(path)
+        if suffix == ".docx":
+            return read_docx(path)
+        if suffix == ".pdf":
+            return read_pdf(path)
+        if suffix in [".xlsx", ".xlsm"]:
+            return read_xlsx(path)
+        return read_text_file(path)
+    except Exception as e:
+        return f"[文件读取失败：{path.name}，原因：{e}]"
+
+
+def limit_text(text: str, max_chars: int = 16000) -> str:
+    text = text or ""
+    if len(text) <= max_chars:
+        return text
+    head = text[: max_chars // 2]
+    tail = text[-max_chars // 2 :]
+    return head + "\n\n...[中间内容已截断]...\n\n" + tail
+
+
+def estimate_tokens(text: str) -> int:
+    text = text or ""
+    zh = len(re.findall(r"[\u4e00-\u9fff]", text))
+    en = len(re.findall(r"[A-Za-z0-9_]+", text))
+    other = max(0, len(text) - zh)
+    return int(math.ceil(zh * 1.1 + en * 0.75 + other * 0.25))
+
+
+def extract_json_block(text: str, default: Any) -> Any:
+    if not text:
+        return default
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+
+    candidates = []
+    for left, right in [("{", "}"), ("[", "]")]:
+        start = text.find(left)
+        end = text.rfind(right)
+        if start >= 0 and end > start:
+            candidates.append(text[start : end + 1])
+
+    for c in candidates:
+        try:
+            return json.loads(c)
+        except Exception:
+            c2 = re.sub(r"```json|```", "", c, flags=re.I).strip()
+            try:
+                return json.loads(c2)
+            except Exception:
+                pass
+    return default
+
+
+def markdown_to_docx(doc: Document, md: str) -> None:
+    for raw in md.splitlines():
+        line = raw.rstrip()
+        if not line:
+            continue
+        if line.startswith("# "):
+            doc.add_heading(line[2:].strip(), level=1)
+        elif line.startswith("## "):
+            doc.add_heading(line[3:].strip(), level=2)
+        elif line.startswith("### "):
+            doc.add_heading(line[4:].strip(), level=3)
+        elif re.match(r"^\s*[-*]\s+", line):
+            doc.add_paragraph(re.sub(r"^\s*[-*]\s+", "", line).strip(), style="List Bullet")
+        elif re.match(r"^\s*\d+[.)、]\s+", line):
+            doc.add_paragraph(re.sub(r"^\s*\d+[.)、]\s+", "", line).strip(), style="List Number")
+        else:
+            doc.add_paragraph(line)
+
+
+def tokenize(text: str) -> List[str]:
+    text = (text or "").lower()
+    return re.findall(r"[\u4e00-\u9fff]|[a-z0-9_]+", text)
+
+
+@dataclass
+class Chunk:
+    source: str
+    text: str
+    idx: int
+
+
+class BM25Index:
+    def __init__(self, chunks: List[Chunk]):
+        self.chunks = chunks
+        self.docs_tokens = [tokenize(c.text) for c in chunks]
+        self.doc_len = [len(t) for t in self.docs_tokens]
+        self.avgdl = sum(self.doc_len) / max(1, len(self.doc_len))
+        self.df: Dict[str, int] = {}
+        for toks in self.docs_tokens:
+            for w in set(toks):
+                self.df[w] = self.df.get(w, 0) + 1
+        self.N = len(chunks)
+
+    def score(self, query: str, doc_i: int, k1: float = 1.5, b: float = 0.75) -> float:
+        q_tokens = tokenize(query)
+        if not q_tokens:
+            return 0.0
+        toks = self.docs_tokens[doc_i]
+        if not toks:
+            return 0.0
+        tf: Dict[str, int] = {}
+        for w in toks:
+            tf[w] = tf.get(w, 0) + 1
+
+        score = 0.0
+        dl = self.doc_len[doc_i]
+        for w in q_tokens:
+            if w not in tf:
+                continue
+            df = self.df.get(w, 0)
+            idf = math.log(1 + (self.N - df + 0.5) / (df + 0.5))
+            freq = tf[w]
+            denom = freq + k1 * (1 - b + b * dl / max(1, self.avgdl))
+            score += idf * (freq * (k1 + 1)) / max(1e-9, denom)
+        return score
+
+    def search(self, query: str, top_k: int = 8) -> List[Chunk]:
+        scored = [(self.score(query, i), c) for i, c in enumerate(self.chunks)]
+        scored = [x for x in scored if x[0] > 0]
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [c for _, c in scored[:top_k]]
+
+
+def chunk_text(text: str, source: str, chunk_size: int = 900, overlap: int = 120) -> List[Chunk]:
+    text = re.sub(r"\n{3,}", "\n\n", text or "").strip()
+    chunks = []
+    if not text:
+        return chunks
+
+    start = 0
+    idx = 1
+    while start < len(text):
+        end = min(len(text), start + chunk_size)
+        piece = text[start:end].strip()
+        if piece:
+            chunks.append(Chunk(source=source, text=piece, idx=idx))
+            idx += 1
+        if end >= len(text):
+            break
+        start = max(0, end - overlap)
+    return chunks
+
+
+def build_context(index: BM25Index, queries: List[str], top_k_each: int = 5, max_chars: int = 14000) -> str:
+    seen = set()
+    selected = []
+    for q in queries:
+        for c in index.search(q, top_k=top_k_each):
+            key = (c.source, c.idx)
+            if key not in seen:
+                seen.add(key)
+                selected.append(c)
+
+    parts = []
+    total = 0
+    for c in selected:
+        block = f"\n[来源：{c.source} / 片段{c.idx}]\n{c.text}\n"
+        if total + len(block) > max_chars:
+            break
+        parts.append(block)
+        total += len(block)
+    return "\n".join(parts)
+
+
+class LLMClient:
+    def __init__(self, api_key: str = "", model: str = "gpt-4.1-mini"):
+        self.api_key = api_key or os.getenv("OPENAI_API_KEY", "")
+        self.model = model or os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+        self.enabled = bool(self.api_key and OpenAI is not None)
+        self.client = OpenAI(api_key=self.api_key) if self.enabled else None
+
+    def complete(self, system: str, user: str, max_output_tokens: int = 3000) -> str:
+        if not self.enabled:
+            return ""
+        try:
+            resp = self.client.responses.create(
+                model=self.model,
+                instructions=system,
+                input=user,
+                max_output_tokens=max_output_tokens,
+            )
+            return getattr(resp, "output_text", "") or ""
+        except Exception as e:
+            return f"[LLM调用失败：{e}]"
+
+
+@dataclass
+class ProjectInput:
+    project_name: str
+    client_name: str
+    industry: str
+    project_background: str
+    raw_requirement: str
+
+
+@dataclass
+class PipelineResult:
+    requirement_json: Dict[str, Any]
+    solution_markdown: str
+    response_rows: List[Dict[str, Any]]
+    compliance_json: Dict[str, Any]
+    token_plan_markdown: str
+    output_files: Dict[str, str] = field(default_factory=dict)
+
+
+class RequirementParserAgent:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
+    def run(self, project: ProjectInput, context: str) -> Dict[str, Any]:
+        system = """你是“需求解析 Agent”，服务于政企售前与招投标场景。
+你必须从客户需求、招标文件、会议纪要、产品资料中提取结构化信息。
+只输出 JSON，不要输出解释性文字。
+JSON字段必须为：
+{
+  "项目背景": "",
+  "客户目标": [],
+  "建设范围": [],
+  "功能需求": [],
+  "非功能需求": [],
+  "技术参数": [{"条款编号":"","原文":"","关键词":"","优先级":"高/中/低"}],
+  "评分点": [],
+  "风险条款": [],
+  "交付物": [],
+  "待确认问题": []
+}
+"""
+        user = f"""项目信息：
+项目名称：{project.project_name}
+客户名称：{project.client_name}
+行业：{project.industry}
+项目背景：{project.project_background}
+
+用户补充需求：
+{project.raw_requirement}
+
+检索到的资料片段：
+{context}
+"""
+        out = self.llm.complete(system, user, max_output_tokens=3500)
+        data = extract_json_block(out, default={})
+        if isinstance(data, dict) and data.get("客户目标") is not None:
+            return data
+        return self.fallback(project, context)
+
+    def fallback(self, project: ProjectInput, context: str) -> Dict[str, Any]:
+        text = "\n".join([project.project_background, project.raw_requirement, context])
+        lines = [x.strip() for x in re.split(r"[\n。；;]", text) if x.strip()]
+        keywords = ["应", "需", "要求", "必须", "支持", "满足", "具备", "接口", "安全", "性能", "部署", "兼容", "评分"]
+        reqs = [x for x in lines if any(k in x for k in keywords)]
+        reqs = reqs[:30]
+
+        tech_params = []
+        for i, line in enumerate(reqs, 1):
+            if any(k in line for k in ["参数", "接口", "性能", "并发", "响应", "安全", "兼容", "部署", "数据"]):
+                tech_params.append({
+                    "条款编号": f"T{i:03d}",
+                    "原文": line[:300],
+                    "关键词": "、".join([k for k in keywords if k in line][:5]),
+                    "优先级": "高" if any(k in line for k in ["必须", "评分", "安全", "性能"]) else "中"
+                })
+
+        return {
+            "项目背景": project.project_background or f"{project.client_name}{project.industry}项目",
+            "客户目标": reqs[:5] or ["提升项目建设效率", "形成标准化系统能力", "保障项目可交付和可验收"],
+            "建设范围": reqs[5:10] or ["需求调研", "方案设计", "系统部署", "测试验收", "运维支撑"],
+            "功能需求": reqs[:15],
+            "非功能需求": [x for x in reqs if any(k in x for k in ["安全", "性能", "稳定", "兼容", "扩展", "响应"])][:10],
+            "技术参数": tech_params,
+            "评分点": [x for x in reqs if "评分" in x or "分" in x][:10],
+            "风险条款": [x for x in reqs if any(k in x for k in ["必须", "不得", "承诺", "处罚", "验收"])][:10],
+            "交付物": ["项目建设方案", "技术响应表", "实施计划", "验收材料", "运维文档"],
+            "待确认问题": ["产品参数是否完全覆盖招标条款", "资质文件是否齐全", "项目周期与交付边界是否明确"]
+        }
+
+
+class SolutionDraftAgent:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
+    def run(self, project: ProjectInput, requirement_json: Dict[str, Any], context: str) -> str:
+        system = """你是“售前方案生成 Agent”。
+你需要生成可直接进入 Word 初稿的中文项目建设方案。
+要求：
+1. 方案风格为政企售前/投标技术方案，正式、稳健、可落地。
+2. 不要编造具体品牌、证书编号、合同金额。
+3. 对没有依据的信息用“建议进一步确认”表达。
+4. 输出 Markdown，不要输出 JSON。
+5. 必须包含以下章节：
+# 项目建设方案
+## 一、项目背景与建设必要性
+## 二、客户需求理解
+## 三、总体建设目标
+## 四、总体技术架构
+## 五、主要建设内容
+## 六、关键功能设计
+## 七、非功能性设计
+## 八、实施计划
+## 九、验收与交付
+## 十、风险控制与后续优化
+"""
+        user = f"""项目信息：
+项目名称：{project.project_name}
+客户名称：{project.client_name}
+行业：{project.industry}
+项目背景：{project.project_background}
+
+结构化需求：
+{json.dumps(requirement_json, ensure_ascii=False, indent=2)}
+
+相关资料片段：
+{context}
+"""
+        out = self.llm.complete(system, user, max_output_tokens=6000)
+        if out and not out.startswith("[LLM调用失败"):
+            return out.strip()
+        return self.fallback(project, requirement_json)
+
+    def fallback(self, project: ProjectInput, req: Dict[str, Any]) -> str:
+        goals = req.get("客户目标", [])[:6]
+        funcs = req.get("功能需求", [])[:12]
+        nonfuncs = req.get("非功能需求", [])[:8]
+        scope = req.get("建设范围", [])[:8]
+
+        return f"""# 项目建设方案
+
+## 一、项目背景与建设必要性
+本项目面向{project.client_name or "目标客户"}在{project.industry or "相关业务"}场景下的数字化建设需求，围绕业务流程规范化、数据资源整合、系统能力提升和后续运维管理开展建设。结合当前需求材料，项目需要在较短周期内形成可实施、可验收、可持续扩展的技术方案。
+
+## 二、客户需求理解
+客户需求主要体现在以下方面：
+{chr(10).join([f"- {x}" for x in goals]) if goals else "- 提升业务处理效率与管理透明度。"}
+
+## 三、总体建设目标
+项目总体目标是构建稳定、安全、易扩展的业务支撑系统，形成从需求采集、功能建设、数据管理、系统部署到验收运维的完整闭环。系统应兼顾当前建设任务和后续扩展需求，避免重复建设和孤立建设。
+
+## 四、总体技术架构
+建议采用“应用层、服务层、数据层、基础设施层、安全运维体系”相结合的总体架构。应用层承载业务功能入口；服务层提供业务逻辑、接口服务和流程控制；数据层负责数据存储、数据治理和数据交换；基础设施层提供计算、网络、存储和安全资源；安全运维体系贯穿系统建设全过程。
+
+## 五、主要建设内容
+{chr(10).join([f"- {x}" for x in scope]) if scope else "- 需求调研与方案设计。"}
+
+## 六、关键功能设计
+{chr(10).join([f"- {x}" for x in funcs]) if funcs else "- 用户管理、权限管理、数据管理、统计分析、日志审计、系统配置等基础功能。"}
+
+## 七、非功能性设计
+{chr(10).join([f"- {x}" for x in nonfuncs]) if nonfuncs else "- 系统应满足安全性、稳定性、可扩展性、易维护性和兼容性要求。"}
+
+## 八、实施计划
+项目建议分为需求确认、方案深化、系统建设、联调测试、试运行、验收交付六个阶段推进。每一阶段均设置明确的交付成果和责任边界，确保项目过程可跟踪、问题可闭环、结果可验收。
+
+## 九、验收与交付
+交付内容建议包括项目建设方案、系统部署文件、功能测试记录、用户操作手册、运维手册、培训材料和验收报告。验收应围绕合同范围、招标条款、功能清单、性能要求和安全要求逐项开展。
+
+## 十、风险控制与后续优化
+项目风险主要包括需求边界不清、产品参数与招标条款存在偏差、接口联调周期不确定、数据质量不足和验收标准不够明确。建议在投标及实施前形成问题确认清单，并在实施阶段建立周例会、问题台账和变更控制机制。
+"""
+
+
+class ParameterMatcherAgent:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
+    def run(self, requirement_json: Dict[str, Any], context: str) -> List[Dict[str, Any]]:
+        system = """你是“技术参数比对 Agent”。
+你需要根据招标技术条款和产品/方案资料，生成技术响应表。
+只输出 JSON 数组，不要输出解释性文字。
+数组元素字段必须为：
+{
+  "序号": 1,
+  "招标条款": "",
+  "匹配结论": "满足/部分满足/需确认/不满足",
+  "依据材料": "",
+  "响应建议": "",
+  "风险等级": "低/中/高"
+}
+判断原则：
+- 资料明确覆盖：满足
+- 资料部分覆盖但缺少关键指标：部分满足
+- 没有找到明确依据：需确认
+- 与条款冲突：不满足
+"""
+        user = f"""结构化需求：
+{json.dumps(requirement_json, ensure_ascii=False, indent=2)}
+
+产品/方案/历史材料片段：
+{context}
+"""
+        out = self.llm.complete(system, user, max_output_tokens=5000)
+        data = extract_json_block(out, default=[])
+        if isinstance(data, list) and data:
+            rows = []
+            for i, r in enumerate(data, 1):
+                if isinstance(r, dict):
+                    rows.append({
+                        "序号": r.get("序号", i),
+                        "招标条款": str(r.get("招标条款", "")),
+                        "匹配结论": str(r.get("匹配结论", "需确认")),
+                        "依据材料": str(r.get("依据材料", "")),
+                        "响应建议": str(r.get("响应建议", "")),
+                        "风险等级": str(r.get("风险等级", "中")),
+                    })
+            if rows:
+                return rows
+        return self.fallback(requirement_json)
+
+    def fallback(self, req: Dict[str, Any]) -> List[Dict[str, Any]]:
+        params = req.get("技术参数", []) or []
+        rows = []
+        for i, p in enumerate(params[:80], 1):
+            raw = p.get("原文", "") if isinstance(p, dict) else str(p)
+            priority = p.get("优先级", "中") if isinstance(p, dict) else "中"
+            rows.append({
+                "序号": i,
+                "招标条款": raw,
+                "匹配结论": "需确认",
+                "依据材料": "当前资料中未检索到完全明确的产品参数依据",
+                "响应建议": "建议由产品线或技术负责人补充参数证明材料后再确定响应口径",
+                "风险等级": "高" if priority == "高" else "中",
+            })
+        if not rows:
+            rows.append({
+                "序号": 1,
+                "招标条款": "暂无明确技术条款",
+                "匹配结论": "需确认",
+                "依据材料": "输入材料中未识别到结构化技术参数",
+                "响应建议": "建议补充招标文件、技术参数表或产品白皮书",
+                "风险等级": "中",
+            })
+        return rows
+
+
+class ComplianceCheckAgent:
+    def __init__(self, llm: LLMClient):
+        self.llm = llm
+
+    def run(self, project: ProjectInput, req: Dict[str, Any], solution_md: str, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        system = """你是“投标合规检查 Agent”。
+你需要检查方案和技术响应表是否存在明显风险。
+只输出 JSON，不要输出解释性文字。
+JSON字段必须为：
+{
+  "总体结论": "",
+  "问题清单": [{"类别":"","问题":"","位置":"","风险等级":"低/中/高","处理建议":""}],
+  "人工复核清单": []
+}
+检查维度：
+- 招标条款是否遗漏
+- 技术响应是否存在“需确认/不满足”
+- 方案章节是否完整
+- 交付物、验收、实施计划是否明确
+- 是否存在无依据承诺、过度承诺、资质缺失风险
+"""
+        user = f"""项目信息：
+{project}
+
+结构化需求：
+{json.dumps(req, ensure_ascii=False, indent=2)}
+
+方案正文：
+{limit_text(solution_md, 12000)}
+
+技术响应表：
+{json.dumps(rows, ensure_ascii=False, indent=2)}
+"""
+        out = self.llm.complete(system, user, max_output_tokens=4000)
+        data = extract_json_block(out, default={})
+        if isinstance(data, dict) and data.get("总体结论") is not None:
+            return data
+        return self.fallback(req, rows)
+
+    def fallback(self, req: Dict[str, Any], rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+        issues = []
+        for r in rows:
+            if r.get("匹配结论") in ["需确认", "不满足", "部分满足"]:
+                issues.append({
+                    "类别": "技术响应",
+                    "问题": f"条款存在{r.get('匹配结论')}情况：{r.get('招标条款', '')[:80]}",
+                    "位置": f"技术响应表第{r.get('序号')}条",
+                    "风险等级": r.get("风险等级", "中"),
+                    "处理建议": r.get("响应建议", "建议补充证明材料并由产品线确认")
+                })
+
+        if not req.get("交付物"):
+            issues.append({
+                "类别": "交付验收",
+                "问题": "交付物清单不够明确",
+                "位置": "结构化需求/方案交付章节",
+                "风险等级": "中",
+                "处理建议": "补充项目文档、部署文件、测试报告、培训材料、验收报告等交付物"
+            })
+
+        return {
+            "总体结论": "初步可形成售前方案和技术响应初稿，但仍需人工复核高风险条款、产品参数依据、资质文件和商务边界。",
+            "问题清单": issues[:50],
+            "人工复核清单": [
+                "逐项确认技术响应表中“需确认/部分满足/不满足”的条款",
+                "核对投标资质、授权文件、人员证书和业绩证明是否齐全",
+                "确认实施周期、验收标准、售后服务承诺是否与商务文件一致",
+                "检查方案中的产品能力描述是否有正式资料支撑",
+                "检查目录、页码、标题编号、附件清单和盖章签字要求"
+            ]
+        }
+
+
+def set_doc_style(doc: Document) -> None:
+    styles = doc.styles
+    styles["Normal"].font.name = "宋体"
+    styles["Normal"].font.size = Pt(10.5)
+    for style_name in ["Heading 1", "Heading 2", "Heading 3"]:
+        styles[style_name].font.name = "黑体"
+
+
+def export_solution_docx(path: Path, project: ProjectInput, solution_md: str) -> None:
+    doc = Document()
+    set_doc_style(doc)
+
+    title = doc.add_paragraph()
+    title.alignment = 1
+    run = title.add_run(project.project_name or "项目建设方案")
+    run.bold = True
+    run.font.size = Pt(18)
+
+    info = doc.add_paragraph()
+    info.add_run("客户名称：").bold = True
+    info.add_run(project.client_name or "待填写")
+    info.add_run("\n行业领域：").bold = True
+    info.add_run(project.industry or "待填写")
+    info.add_run("\n生成说明：").bold = True
+    info.add_run("本文档由 AI 售前方案与投标材料 Agent 生成，正式提交前需人工复核。")
+
+    doc.add_page_break()
+    markdown_to_docx(doc, solution_md)
+    doc.save(str(path))
+
+
+def export_response_xlsx(path: Path, rows: List[Dict[str, Any]]) -> None:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "技术响应表"
+
+    headers = ["序号", "招标条款", "匹配结论", "依据材料", "响应建议", "风险等级"]
+    ws.append(headers)
+
+    fill = PatternFill("solid", fgColor="D9EAF7")
+    thin = Side(style="thin", color="BBBBBB")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.fill = fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border
+
+    for r in rows:
+        ws.append([r.get(h, "") for h in headers])
+
+    widths = {
+        "A": 8,
+        "B": 55,
+        "C": 14,
+        "D": 38,
+        "E": 45,
+        "F": 12,
+    }
+    for col, width in widths.items():
+        ws.column_dimensions[col].width = width
+
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+
+    ws.freeze_panes = "A2"
+    wb.save(str(path))
+
+
+def export_checklist_docx(path: Path, project: ProjectInput, compliance: Dict[str, Any]) -> None:
+    doc = Document()
+    set_doc_style(doc)
+    doc.add_heading("人工复核清单与风险检查报告", level=1)
+
+    p = doc.add_paragraph()
+    p.add_run("项目名称：").bold = True
+    p.add_run(project.project_name or "待填写")
+    p.add_run("\n总体结论：").bold = True
+    p.add_run(compliance.get("总体结论", ""))
+
+    doc.add_heading("一、问题清单", level=2)
+    table = doc.add_table(rows=1, cols=5)
+    table.style = "Table Grid"
+    headers = ["类别", "问题", "位置", "风险等级", "处理建议"]
+    for i, h in enumerate(headers):
+        table.rows[0].cells[i].text = h
+
+    for item in compliance.get("问题清单", []):
+        row = table.add_row().cells
+        for i, h in enumerate(headers):
+            row[i].text = str(item.get(h, ""))
+
+    doc.add_heading("二、人工复核清单", level=2)
+    for x in compliance.get("人工复核清单", []):
+        doc.add_paragraph(str(x), style="List Bullet")
+
+    doc.save(str(path))
+
+
+def build_token_plan(project: ProjectInput, docs_text: str, req: Dict[str, Any], solution_md: str, rows: List[Dict[str, Any]]) -> str:
+    input_tokens = estimate_tokens(project.raw_requirement + project.project_background + docs_text)
+    req_tokens = estimate_tokens(json.dumps(req, ensure_ascii=False))
+    sol_tokens = estimate_tokens(solution_md)
+    rows_tokens = estimate_tokens(json.dumps(rows, ensure_ascii=False))
+    total_once = input_tokens + req_tokens + sol_tokens + rows_tokens
+
+    return f"""# Token Plan 与额度估算
+
+## 1. 项目
+- 项目名称：{project.project_name}
+- 客户名称：{project.client_name}
+- 行业：{project.industry}
+
+## 2. 单项目 Token 粗略估算
+- 输入资料估算：约 {input_tokens:,} tokens
+- 需求解析输出：约 {req_tokens:,} tokens
+- 方案正文输出：约 {sol_tokens:,} tokens
+- 技术响应表输出：约 {rows_tokens:,} tokens
+- 单次完整流程合计：约 {total_once:,} tokens
+
+## 3. 日常使用估算
+若每天处理 10 个售前/投标项目，约消耗 {total_once * 10:,} tokens。
+若每天处理 30 个售前/投标项目，约消耗 {total_once * 30:,} tokens。
+
+## 4. 降本策略
+1. 对产品白皮书、历史方案、资质文件建立本地知识库，仅检索相关片段进入模型上下文。
+2. 对固定章节使用模板生成，减少重复输入。
+3. 对技术响应表进行分批处理，只对“高风险/需确认”条款调用大模型二次核查。
+4. 对常见行业场景沉淀标准方案片段，减少每次从零生成的 token 成本。
+
+## 5. 预期效果
+该 Agent 可将售前初版方案和技术响应表的初稿生成时间从 1～2 天压缩到 1～2 小时，并将技术条款人工初筛工作量降低约 60% 以上。正式投标前仍需产品线、商务、法务和项目经理进行人工复核。
+"""
+
+
+class SalesBidAgentPipeline:
+    def __init__(self, llm: LLMClient):
+        self.req_agent = RequirementParserAgent(llm)
+        self.solution_agent = SolutionDraftAgent(llm)
+        self.matcher_agent = ParameterMatcherAgent(llm)
+        self.compliance_agent = ComplianceCheckAgent(llm)
+
+    def run(self, project: ProjectInput, files: List[Path], output_dir: Path) -> PipelineResult:
+        chunks = []
+        all_text_parts = []
+
+        for f in files:
+            text = extract_text_from_file(f)
+            all_text_parts.append(f"\n--- 文件：{f.name} ---\n{text}")
+            chunks.extend(chunk_text(text, source=f.name))
+
+        if not chunks:
+            fallback_text = "\n".join([project.project_background, project.raw_requirement])
+            chunks = chunk_text(fallback_text, source="用户输入")
+
+        index = BM25Index(chunks)
+
+        req_context = build_context(index, [
+            "客户需求 建设目标 功能需求 非功能需求 技术参数 评分 条款",
+            project.raw_requirement,
+            project.project_background
+        ], top_k_each=8, max_chars=16000)
+
+        req = self.req_agent.run(project, req_context)
+
+        solution_context = build_context(index, [
+            "产品能力 解决方案 系统架构 实施计划 验收 交付 运维",
+            "历史方案 白皮书 技术路线 功能模块 安全 性能",
+        ], top_k_each=8, max_chars=18000)
+
+        solution_md = self.solution_agent.run(project, req, solution_context)
+
+        match_context = build_context(index, [
+            "产品参数 技术参数 指标 性能 接口 安全 兼容 部署",
+            "白皮书 产品说明 技术规格 参数表",
+        ], top_k_each=10, max_chars=18000)
+
+        rows = self.matcher_agent.run(req, match_context)
+        compliance = self.compliance_agent.run(project, req, solution_md, rows)
+
+        token_plan = build_token_plan(project, "\n".join(all_text_parts), req, solution_md, rows)
+
+        result = PipelineResult(
+            requirement_json=req,
+            solution_markdown=solution_md,
+            response_rows=rows,
+            compliance_json=compliance,
+            token_plan_markdown=token_plan,
+        )
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        json_path = output_dir / "01_结构化需求.json"
+        solution_path = output_dir / "02_项目建设方案.docx"
+        response_path = output_dir / "03_技术响应表.xlsx"
+        checklist_path = output_dir / "04_人工复核清单.docx"
+        token_path = output_dir / "05_token_plan.md"
+
+        json_path.write_text(json.dumps(req, ensure_ascii=False, indent=2), encoding="utf-8")
+        export_solution_docx(solution_path, project, solution_md)
+        export_response_xlsx(response_path, rows)
+        export_checklist_docx(checklist_path, project, compliance)
+        token_path.write_text(token_plan, encoding="utf-8")
+
+        result.output_files = {
+            "结构化需求 JSON": str(json_path),
+            "项目建设方案 Word": str(solution_path),
+            "技术响应表 Excel": str(response_path),
+            "人工复核清单 Word": str(checklist_path),
+            "Token Plan": str(token_path),
+        }
+        return result
+
+
+def save_uploaded_files(uploaded_files, project_dir: Path) -> List[Path]:
+    upload_dir = project_dir / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for uf in uploaded_files or []:
+        filename = safe_filename(uf.name)
+        path = upload_dir / filename
+        with path.open("wb") as f:
+            f.write(uf.getbuffer())
+        saved.append(path)
+    return saved
+
+
+def make_zip(output_dir: Path) -> bytes:
+    zip_base = output_dir.parent / f"{output_dir.name}_打包结果"
+    zip_path = shutil.make_archive(str(zip_base), "zip", root_dir=str(output_dir))
+    return Path(zip_path).read_bytes()
+
+
+def render_download_button(label: str, file_path: str):
+    path = Path(file_path)
+    if path.exists():
+        data = path.read_bytes()
+        st.download_button(
+            label=label,
+            data=data,
+            file_name=path.name,
+            mime="application/octet-stream",
+            use_container_width=True,
+        )
+
+
+def main():
+    st.set_page_config(page_title=APP_TITLE, layout="wide")
+    st.title(APP_TITLE)
+
+    with st.sidebar:
+        st.header("模型设置")
+        api_key = st.text_input(
+            "OPENAI_API_KEY（可不填；不填则使用模板兜底）",
+            type="password",
+            value=os.getenv("OPENAI_API_KEY", "")
+        )
+        model = st.text_input("模型名称", value=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"))
+        st.caption("建议先用少量材料测试，再上传完整招标文件、产品资料和历史方案。")
+
+    col1, col2 = st.columns([1, 1])
+    with col1:
+        project_name = st.text_input("项目名称", value="某政企数字化建设项目")
+        client_name = st.text_input("客户名称", value="某客户单位")
+    with col2:
+        industry = st.text_input("行业领域", value="政企信息化 / 数字化平台")
+        project_background = st.text_area(
+            "项目背景",
+            height=120,
+            value="客户希望建设统一的信息化平台，提高业务协同、数据管理和项目运维能力。"
+        )
+
+    raw_requirement = st.text_area(
+        "补充需求 / 会议纪要 / 招标核心条款",
+        height=180,
+        placeholder="可粘贴客户需求、招标条款、评分点、技术参数等文本。"
+    )
+
+    uploaded_files = st.file_uploader(
+        "上传资料（支持 pdf/docx/txt/md/csv/xlsx）",
+        type=["pdf", "docx", "txt", "md", "csv", "xlsx", "xlsm", "json", "log"],
+        accept_multiple_files=True,
+    )
+
+    run_btn = st.button("开始生成售前方案与投标材料", type="primary", use_container_width=True)
+
+    if run_btn:
+        if not project_name.strip():
+            st.error("请填写项目名称。")
+            return
+
+        project_id = safe_filename(project_name) + "_" + now_id()
+        project_dir = BASE_DIR / project_id
+        output_dir = project_dir / "outputs"
+        project_dir.mkdir(parents=True, exist_ok=True)
+
+        files = save_uploaded_files(uploaded_files, project_dir)
+
+        project = ProjectInput(
+            project_name=project_name.strip(),
+            client_name=client_name.strip(),
+            industry=industry.strip(),
+            project_background=project_background.strip(),
+            raw_requirement=raw_requirement.strip(),
+        )
+
+        llm = LLMClient(api_key=api_key.strip(), model=model.strip())
+        pipeline = SalesBidAgentPipeline(llm)
+
+        with st.spinner("正在解析资料、生成方案、比对技术参数并输出材料..."):
+            result = pipeline.run(project, files, output_dir)
+
+        st.success("生成完成。")
+
+        tab1, tab2, tab3, tab4, tab5 = st.tabs(["结构化需求", "方案预览", "技术响应表", "风险检查", "下载"])
+
+        with tab1:
+            st.json(result.requirement_json)
+
+        with tab2:
+            st.markdown(result.solution_markdown)
+
+        with tab3:
+            st.dataframe(result.response_rows, use_container_width=True)
+
+        with tab4:
+            st.json(result.compliance_json)
+
+        with tab5:
+            st.subheader("单文件下载")
+            for label, p in result.output_files.items():
+                render_download_button(label, p)
+
+            st.subheader("打包下载")
+            zip_bytes = make_zip(output_dir)
+            st.download_button(
+                "下载全部结果 ZIP",
+                data=zip_bytes,
+                file_name=f"{project_id}_outputs.zip",
+                mime="application/zip",
+                use_container_width=True,
+            )
+
+            st.code(str(output_dir), language="text")
+
+    with st.expander("本系统的 Agent 流程"):
+        st.markdown("""
+1. **需求解析 Agent**：从招标文件、客户需求、会议纪要中提取项目背景、建设目标、功能需求、非功能需求、技术参数、评分点和风险条款。
+2. **方案生成 Agent**：基于需求和知识库片段生成项目建设方案初稿。
+3. **参数比对 Agent**：将招标技术条款与产品资料、历史方案进行逐项比对，形成技术响应表。
+4. **合规检查 Agent**：检查遗漏条款、需确认条款、过度承诺、交付验收不明确等风险。
+5. **材料汇总模块**：输出 Word 方案、Excel 技术响应表、Word 复核清单、结构化 JSON 和 Token Plan。
+""")
+
+
+if __name__ == "__main__":
+    main()
